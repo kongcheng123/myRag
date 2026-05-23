@@ -1,0 +1,776 @@
+import hashlib
+import json
+import os
+import re
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from dotenv import load_dotenv
+from langchain_core.documents import Document
+from langchain_core.prompts import PromptTemplate
+from langchain_openai import ChatOpenAI
+
+import pdfplumber
+
+
+CURRENT_DIR = Path(__file__).resolve().parent
+PAGEINDEX_ROOT = CURRENT_DIR.parent / "PageIndex"
+DEFAULT_DEEPSEEK_API_BASE = "https://api.deepseek.com/v1"
+
+
+def _load_runtime_env() -> None:
+    for env_path in (CURRENT_DIR / ".env", CURRENT_DIR.parent / ".env", PAGEINDEX_ROOT / ".env"):
+        if env_path.exists():
+            load_dotenv(env_path, override=False)
+
+    load_dotenv(override=False)
+
+    if not os.getenv("OPENAI_API_KEY") and os.getenv("CHATGPT_API_KEY"):
+        os.environ["OPENAI_API_KEY"] = os.getenv("CHATGPT_API_KEY", "")
+    if not os.getenv("OPENAI_API_BASE") and os.getenv("OPENAI_BASE_URL"):
+        os.environ["OPENAI_API_BASE"] = os.getenv("OPENAI_BASE_URL", "")
+    if not os.getenv("DEEPSEEK_API_BASE") and os.getenv("DEEPSEEK_BASE_URL"):
+        os.environ["DEEPSEEK_API_BASE"] = os.getenv("DEEPSEEK_BASE_URL", "")
+
+
+def _get_env_value(*keys: str) -> Optional[str]:
+    for key in keys:
+        value = os.getenv(key)
+        if value:
+            return value.strip()
+    return None
+
+
+def _resolve_model_provider(model_name: str) -> Tuple[str, str]:
+    normalized_model = (model_name or "").strip().removeprefix("litellm/")
+    if normalized_model.startswith("openai/"):
+        return "openai", normalized_model.split("/", 1)[1]
+    if normalized_model.startswith("deepseek/"):
+        return "deepseek", normalized_model.split("/", 1)[1]
+    if normalized_model.lower().startswith("deepseek"):
+        return "deepseek", normalized_model
+    return "openai", normalized_model
+
+
+def _prepare_pageindex_model(model_name: str) -> str:
+    normalized_model = (model_name or "").strip().removeprefix("litellm/")
+    provider, provider_model = _resolve_model_provider(normalized_model)
+    if provider != "deepseek":
+        return normalized_model
+
+    deepseek_api_key = _get_env_value("DEEPSEEK_API_KEY", "OPENAI_API_KEY", "CHATGPT_API_KEY")
+    if deepseek_api_key and not os.getenv("DEEPSEEK_API_KEY"):
+        os.environ["DEEPSEEK_API_KEY"] = deepseek_api_key
+
+    deepseek_api_base = _get_env_value(
+        "DEEPSEEK_API_BASE",
+        "DEEPSEEK_BASE_URL",
+        "OPENAI_API_BASE",
+        "OPENAI_BASE_URL",
+    )
+    if deepseek_api_base and not os.getenv("DEEPSEEK_API_BASE"):
+        os.environ["DEEPSEEK_API_BASE"] = deepseek_api_base
+
+    return f"deepseek/{provider_model}"
+
+
+def _resolve_default_llm_model(model_name: Optional[str] = None) -> str:
+    if model_name and model_name.strip():
+        return model_name.strip()
+
+    configured_model = _get_env_value("RAG_LLM_MODEL", "LLM_MODEL")
+    if configured_model:
+        return configured_model
+
+    if _get_env_value("DEEPSEEK_API_KEY"):
+        return "deepseek-chat"
+
+    return "gpt-3.5-turbo"
+
+
+def build_chat_llm(model_name: str, temperature: float = 0) -> ChatOpenAI:
+    provider, provider_model = _resolve_model_provider(model_name)
+    llm_kwargs: Dict[str, Any] = {
+        "model_name": provider_model,
+        "temperature": temperature,
+    }
+
+    if provider == "deepseek":
+        deepseek_api_key = _get_env_value("DEEPSEEK_API_KEY", "OPENAI_API_KEY", "CHATGPT_API_KEY")
+        if not deepseek_api_key:
+            raise ValueError("未找到 DeepSeek API Key，请在 .env 中配置 DEEPSEEK_API_KEY。")
+
+        llm_kwargs["openai_api_key"] = deepseek_api_key
+        llm_kwargs["openai_api_base"] = (
+            _get_env_value(
+                "DEEPSEEK_API_BASE",
+                "DEEPSEEK_BASE_URL",
+                "OPENAI_API_BASE",
+                "OPENAI_BASE_URL",
+            )
+            or DEFAULT_DEEPSEEK_API_BASE
+        )
+    else:
+        openai_api_key = _get_env_value("OPENAI_API_KEY", "CHATGPT_API_KEY")
+        openai_api_base = _get_env_value("OPENAI_API_BASE", "OPENAI_BASE_URL")
+        if not openai_api_key:
+            raise ValueError("未找到 OpenAI API Key，请在 .env 中配置 OPENAI_API_KEY 或 CHATGPT_API_KEY。")
+        if openai_api_key:
+            llm_kwargs["openai_api_key"] = openai_api_key
+        if openai_api_base:
+            llm_kwargs["openai_api_base"] = openai_api_base
+
+    return ChatOpenAI(**llm_kwargs)
+
+
+_load_runtime_env()
+
+if str(PAGEINDEX_ROOT) not in sys.path:
+    sys.path.insert(0, str(PAGEINDEX_ROOT))
+
+from pageindex import PageIndexClient
+
+
+# ================== 1. 文档解析与预处理 ==================
+
+class DocumentParser:
+    """支持 PDF、TXT 和 Markdown 文档，提取摘要生成所需的分页文本。"""
+
+    @staticmethod
+    def parse_pdf(file_path: str) -> List[Dict[str, Any]]:
+        pages = []
+        with pdfplumber.open(file_path) as pdf:
+            for i, page in enumerate(pdf.pages, start=1):
+                text = page.extract_text()
+                if text and text.strip():
+                    pages.append({
+                        "page_num": i,
+                        "text": text.strip(),
+                        "metadata": {"source": file_path, "page": i},
+                    })
+        return pages
+
+    @staticmethod
+    def parse_text(file_path: str, chars_per_page: int = 3000) -> List[Dict[str, Any]]:
+        with open(file_path, "r", encoding="utf-8") as f:
+            full_text = f.read()
+
+        pages = []
+        for i, start in enumerate(range(0, len(full_text), chars_per_page), start=1):
+            page_text = full_text[start:start + chars_per_page]
+            if page_text.strip():
+                pages.append({
+                    "page_num": i,
+                    "text": page_text.strip(),
+                    "metadata": {"source": file_path, "page": i},
+                })
+        return pages
+
+
+# ================== 2. 文档摘要生成 ==================
+
+class Summarizer:
+    """使用 LLM 生成文档级摘要，供第一阶段文档路由使用。"""
+
+    def __init__(self, llm_model: Optional[str] = None):
+        self.llm = build_chat_llm(_resolve_default_llm_model(llm_model), temperature=0)
+
+    def summarize_document(self, pages: List[Dict[str, Any]], doc_name: str) -> str:
+        full_text = "\n".join([p["text"] for p in pages])
+        if len(full_text) > 8000:
+            full_text = full_text[:8000]
+
+        prompt = PromptTemplate(
+            template=(
+                "请用中文为以下文档生成一个简洁摘要，突出核心主题、关键结论、时间范围（如有）和适用场景。"
+                "\n\n文档名称：{doc_name}\n\n文档内容：{text}\n\n摘要："
+            ),
+            input_variables=["doc_name", "text"],
+        )
+        chain = prompt | self.llm
+        summary = chain.invoke({"doc_name": doc_name, "text": full_text}).content
+        return summary.strip()
+
+
+# ================== 3. 持久化组件 ==================
+class SummaryVectorStore:
+    """本地保存摘要信息，并用轻量字符匹配召回候选文档。"""
+
+    def __init__(self, persist_dir: str):
+        self.persist_dir = Path(persist_dir)
+        self.persist_dir.mkdir(parents=True, exist_ok=True)
+        self.summary_path = self.persist_dir / "summaries.json"
+        self.summary_records = self._load()
+
+    def _load(self) -> Dict[str, Dict[str, Any]]:
+        if not self.summary_path.exists():
+            return {}
+
+        try:
+            with open(self.summary_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (json.JSONDecodeError, OSError):
+            return {}
+
+        return data if isinstance(data, dict) else {}
+
+    def _save(self) -> None:
+        with open(self.summary_path, "w", encoding="utf-8") as f:
+            json.dump(self.summary_records, f, ensure_ascii=False, indent=2)
+
+    def add_document_summary(self, doc_id: str, summary: str, metadata: Dict[str, Any]):
+        self.summary_records[doc_id] = {
+            "summary": summary,
+            "metadata": metadata,
+        }
+        self._save()
+
+    def search_documents_by_query(self, query: str, k: int = 5) -> List[Tuple[Document, float]]:
+        scored_documents = []
+        for doc_id, item in self.summary_records.items():
+            summary = str(item.get("summary", ""))
+            metadata = item.get("metadata", {}) if isinstance(item.get("metadata", {}), dict) else {}
+            score = self._score_summary(query, summary, metadata)
+            if score <= 0:
+                continue
+
+            document = Document(
+                page_content=summary,
+                metadata={
+                    **metadata,
+                    "doc_id": metadata.get("doc_id") or doc_id,
+                },
+            )
+            scored_documents.append((document, float(score)))
+
+        scored_documents.sort(key=lambda item: item[1], reverse=True)
+        return scored_documents[:k]
+
+    @staticmethod
+    def _tokenize(text: str) -> List[str]:
+        return re.findall(r"[\w\u4e00-\u9fff]+", (text or "").lower())
+
+    @classmethod
+    def _score_summary(cls, query: str, summary: str, metadata: Dict[str, Any]) -> int:
+        query_text = "".join((query or "").lower().split())
+        if not query_text:
+            return 0
+
+        search_text = " ".join(
+            [
+                str(metadata.get("title", "")),
+                summary,
+                str(metadata.get("source_type", "")),
+            ]
+        ).lower()
+        normalized_search_text = "".join(search_text.split())
+        if not normalized_search_text:
+            return 0
+
+        direct_match_bonus = len(query_text) * 2 if query_text in normalized_search_text else 0
+        query_tokens = set(cls._tokenize(query))
+        summary_tokens = set(cls._tokenize(search_text))
+        token_overlap_score = len(query_tokens & summary_tokens) * 3
+
+        query_chars = {char for char in query_text if char.isalnum() or "\u4e00" <= char <= "\u9fff"}
+        summary_chars = {
+            char for char in normalized_search_text if char.isalnum() or "\u4e00" <= char <= "\u9fff"
+        }
+        char_overlap_score = len(query_chars & summary_chars)
+
+        return direct_match_bonus + token_overlap_score + char_overlap_score
+
+
+class DocumentRegistry:
+    """保存摘要索引、PageIndex 索引和源文档之间的映射关系。"""
+
+    def __init__(self, registry_path: Path):
+        self.registry_path = registry_path
+        self.registry_path.parent.mkdir(parents=True, exist_ok=True)
+        self.records = self._load()
+
+    def _load(self) -> Dict[str, Dict[str, Any]]:
+        if not self.registry_path.exists():
+            return {}
+
+        try:
+            with open(self.registry_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (json.JSONDecodeError, OSError):
+            return {}
+
+        return data if isinstance(data, dict) else {}
+
+    def save(self):
+        with open(self.registry_path, "w", encoding="utf-8") as f:
+            json.dump(self.records, f, ensure_ascii=False, indent=2)
+
+    def register(self, record: Dict[str, Any]):
+        self.records[record["doc_id"]] = record
+        self.save()
+
+    def get(self, doc_id: str) -> Dict[str, Any]:
+        return self.records.get(doc_id, {})
+
+    def contains(self, doc_id: str) -> bool:
+        return doc_id in self.records
+
+
+# ================== 4. PageIndex 精定位 ==================
+
+class PageIndexLocator:
+    """基于 PageIndex 结构树选择最相关的定位范围。"""
+
+    def __init__(self, pageindex_client: PageIndexClient, llm_model: Optional[str] = None):
+        self.pageindex_client = pageindex_client
+        self.llm = build_chat_llm(_resolve_default_llm_model(llm_model), temperature=0)
+        self.range_prompt = PromptTemplate(
+            template=(
+                "你是一个文档检索规划器。下面提供的是文档结构树 JSON。"
+                "PDF 节点通常包含 start_index 和 end_index，表示页码范围；"
+                "Markdown 节点通常包含 line_num，表示行号。"
+                "\n\n请根据用户问题，从结构树中选择最相关的 1 到 {max_ranges} 个定位范围。"
+                "\n返回严格 JSON，不要解释，不要输出 Markdown。"
+                "\n返回格式如下："
+                "\n{{\"ranges\": [{{\"start_location\": 12, \"end_location\": 15, \"reason\": \"...\"}}]}}"
+                "\n要求："
+                "\n1. 如果节点包含 start_index 和 end_index，就直接使用它们。"
+                "\n2. 如果节点只有 line_num，就把 start_location 和 end_location 都设为该 line_num。"
+                "\n3. 只返回整数范围。"
+                "\n4. 如果无法判断，返回 {{\"ranges\": []}}。"
+                "\n\n问题：{question}"
+                "\n\n结构树：{structure}"
+            ),
+            input_variables=["question", "structure", "max_ranges"],
+        )
+
+    def locate_relevant_ranges(
+        self,
+        pageindex_doc_id: str,
+        question: str,
+        max_ranges: int = 2,
+    ) -> List[Dict[str, Any]]:
+        structure_json = self.pageindex_client.get_document_structure(pageindex_doc_id)
+        if not structure_json:
+            return []
+
+        chain = self.range_prompt | self.llm
+        response = chain.invoke(
+            {
+                "question": question,
+                "structure": structure_json,
+                "max_ranges": max_ranges,
+            }
+        ).content
+        ranges = self._parse_ranges(response, max_ranges=max_ranges)
+        if ranges:
+            return ranges
+
+        return self._fallback_ranges(question, structure_json, max_ranges=max_ranges)
+
+    def _parse_ranges(self, raw_text: str, max_ranges: int) -> List[Dict[str, Any]]:
+        json_text = self._extract_json_text(raw_text)
+        try:
+            data = json.loads(json_text)
+        except json.JSONDecodeError:
+            return []
+
+        if isinstance(data, dict):
+            raw_ranges = data.get("ranges", [])
+        elif isinstance(data, list):
+            raw_ranges = data
+        else:
+            raw_ranges = []
+
+        normalized_ranges = []
+        for item in raw_ranges:
+            if not isinstance(item, dict):
+                continue
+            start = item.get("start_location")
+            end = item.get("end_location", start)
+            try:
+                start = int(start)
+                end = int(end)
+            except (TypeError, ValueError):
+                continue
+
+            if start <= 0 or end <= 0:
+                continue
+            if end < start:
+                start, end = end, start
+
+            normalized_ranges.append(
+                {
+                    "start_location": start,
+                    "end_location": end,
+                    "reason": str(item.get("reason", "结构树命中")).strip() or "结构树命中",
+                }
+            )
+
+        return normalized_ranges[:max_ranges]
+
+    def _fallback_ranges(
+        self,
+        question: str,
+        structure_json: str,
+        max_ranges: int,
+    ) -> List[Dict[str, Any]]:
+        try:
+            structure = json.loads(structure_json)
+        except json.JSONDecodeError:
+            return []
+
+        nodes = self._flatten_nodes(structure)
+        scored_nodes = []
+        for node in nodes:
+            location_range = self._node_to_range(node)
+            if not location_range:
+                continue
+            score = self._score_node(question, node)
+            if score <= 0:
+                continue
+            scored_nodes.append((score, node, location_range))
+
+        scored_nodes.sort(key=lambda item: item[0], reverse=True)
+
+        fallback_ranges = []
+        seen = set()
+        for _, node, location_range in scored_nodes:
+            dedupe_key = (location_range[0], location_range[1])
+            if dedupe_key in seen:
+                continue
+            seen.add(dedupe_key)
+            fallback_ranges.append(
+                {
+                    "start_location": location_range[0],
+                    "end_location": location_range[1],
+                    "reason": f"结构树回退命中：{node.get('title', '未命名节点')}",
+                }
+            )
+            if len(fallback_ranges) >= max_ranges:
+                break
+
+        return fallback_ranges
+
+    @staticmethod
+    def _extract_json_text(raw_text: str) -> str:
+        fenced_match = re.search(r"```(?:json)?\s*(.*?)\s*```", raw_text, flags=re.DOTALL | re.IGNORECASE)
+        if fenced_match:
+            return fenced_match.group(1).strip()
+
+        object_start = raw_text.find("{")
+        object_end = raw_text.rfind("}")
+        if object_start != -1 and object_end != -1 and object_end > object_start:
+            return raw_text[object_start:object_end + 1].strip()
+
+        return raw_text.strip()
+
+    @staticmethod
+    def _flatten_nodes(nodes: Any) -> List[Dict[str, Any]]:
+        if isinstance(nodes, dict):
+            nodes = [nodes]
+
+        flat_nodes = []
+        for node in nodes or []:
+            if not isinstance(node, dict):
+                continue
+            flat_nodes.append(node)
+            flat_nodes.extend(PageIndexLocator._flatten_nodes(node.get("nodes", [])))
+        return flat_nodes
+
+    @staticmethod
+    def _node_to_range(node: Dict[str, Any]) -> Tuple[int, int]:
+        start_index = node.get("start_index")
+        end_index = node.get("end_index")
+        line_num = node.get("line_num")
+
+        if start_index is not None:
+            start_location = int(start_index)
+            end_location = int(end_index if end_index is not None else start_index)
+            return start_location, end_location
+
+        if line_num is not None:
+            line_location = int(line_num)
+            return line_location, line_location
+
+        return ()
+
+    @staticmethod
+    def _score_node(question: str, node: Dict[str, Any]) -> int:
+        question_text = "".join(question.lower().split())
+        if not question_text:
+            return 0
+
+        node_text = " ".join(
+            str(node.get(field, "")) for field in ("title", "summary", "prefix_summary")
+        ).lower()
+        node_text = "".join(node_text.split())
+        if not node_text:
+            return 0
+
+        direct_match_bonus = len(question_text) * 2 if question_text in node_text else 0
+        question_chars = {char for char in question_text if char.isalnum() or "\u4e00" <= char <= "\u9fff"}
+        node_chars = {char for char in node_text if char.isalnum() or "\u4e00" <= char <= "\u9fff"}
+        return direct_match_bonus + len(question_chars & node_chars)
+
+
+# ================== 5. 完整流水线 ==================
+
+class MultiDocumentRAG:
+    def __init__(self, doc_folder: str, llm_model: Optional[str] = None, persist_dir: str = "./rag_store"):
+        self.doc_folder = Path(doc_folder)
+        self.llm_model = _resolve_default_llm_model(llm_model)
+        self.pageindex_model = _prepare_pageindex_model(self.llm_model)
+        self.persist_dir = Path(persist_dir)
+        self.persist_dir.mkdir(parents=True, exist_ok=True)
+
+        self.parser = DocumentParser()
+        self.summarizer = Summarizer(llm_model=llm_model)
+        self.vector_store = SummaryVectorStore(str(self.persist_dir / "chroma"))
+        self.registry = DocumentRegistry(self.persist_dir / "document_registry.json")
+        self.pageindex_source_dir = self.persist_dir / "pageindex_sources"
+        self.pageindex_source_dir.mkdir(parents=True, exist_ok=True)
+
+        self.pageindex_client = PageIndexClient(
+            workspace=str(self.persist_dir / "pageindex_workspace"),
+            model=self.pageindex_model,
+            retrieve_model=self.pageindex_model,
+        )
+        self.pageindex_locator = PageIndexLocator(self.pageindex_client, llm_model=llm_model)
+        self.answer_llm = build_chat_llm(self.llm_model, temperature=0)
+
+    def ingest_documents(self):
+        """遍历文件夹，生成摘要索引和 PageIndex 索引。"""
+        for file_path in sorted(self.doc_folder.iterdir()):
+            if not file_path.is_file():
+                continue
+
+            suffix = file_path.suffix.lower()
+            if suffix == ".pdf":
+                pages = self.parser.parse_pdf(str(file_path))
+            elif suffix in {".txt", ".md", ".markdown"}:
+                pages = self.parser.parse_text(str(file_path))
+            else:
+                continue
+
+            if not pages:
+                print(f"警告: {file_path.name} 无有效内容，跳过")
+                continue
+
+            doc_id, source_hash = self._build_doc_id(file_path)
+            if self.registry.contains(doc_id):
+                print(f"已跳过已入库文档: {doc_id}")
+                continue
+
+            summary = self.summarizer.summarize_document(pages, file_path.stem)
+            pageindex_source_path, pageindex_mode, location_unit = self._prepare_pageindex_source(file_path, doc_id)
+            pageindex_doc_id = self.pageindex_client.index(str(pageindex_source_path), mode=pageindex_mode)
+
+            record = {
+                "doc_id": doc_id,
+                "source_path": str(file_path.resolve()),
+                "summary_store_id": doc_id,
+                "pageindex_doc_id": pageindex_doc_id,
+                "pageindex_source_path": str(pageindex_source_path.resolve()),
+                "pageindex_mode": pageindex_mode,
+                "title": file_path.stem,
+                "total_pages": len(pages),
+                "source_type": suffix.lstrip("."),
+                "location_unit": location_unit,
+                "source_hash": source_hash,
+                "summary": summary,
+                "ingested_at": datetime.now().isoformat(timespec="seconds"),
+            }
+            self.registry.register(record)
+
+            metadata = {
+                "source": record["source_path"],
+                "doc_id": doc_id,
+                "pageindex_doc_id": pageindex_doc_id,
+                "title": record["title"],
+                "total_pages": len(pages),
+                "source_type": record["source_type"],
+                "location_unit": location_unit,
+            }
+            self.vector_store.add_document_summary(doc_id, summary, metadata)
+            print(f"已入库文档: {doc_id}，摘要: {summary[:100]}...")
+
+    def query(
+        self,
+        question: str,
+        top_k_docs: int = 3,
+        context_pages: int = 1,
+        max_ranges_per_doc: int = 2,
+    ) -> str:
+        """
+        查询步骤：
+        1. 用摘要向量库召回候选文档。
+        2. 对每个候选文档读取 PageIndex 结构树，并选择相关定位范围。
+        3. 通过 PageIndex 获取少量高相关内容。
+        4. 将局部上下文交给 LLM 生成答案。
+        """
+        doc_results = self.vector_store.search_documents_by_query(question, k=top_k_docs)
+        if not doc_results:
+            return "未找到相关文档。"
+
+        contexts = []
+        for doc_document, _ in doc_results:
+            doc_id = doc_document.metadata.get("doc_id")
+            if not doc_id:
+                continue
+
+            record = self.registry.get(doc_id)
+            if not record:
+                continue
+
+            pageindex_doc_id = record.get("pageindex_doc_id")
+            if not pageindex_doc_id:
+                continue
+
+            ranges = self.pageindex_locator.locate_relevant_ranges(
+                pageindex_doc_id,
+                question,
+                max_ranges=max_ranges_per_doc,
+            )
+            if not ranges:
+                continue
+
+            contexts.extend(self._build_doc_contexts(record, ranges, padding=context_pages))
+
+        if not contexts:
+            return "在候选文档中未能通过 PageIndex 定位到相关内容。"
+
+        combined_context = "\n\n---\n\n".join(contexts)
+        answer_prompt = PromptTemplate(
+            template=(
+                "请根据以下从候选文档中精定位得到的内容回答用户问题。"
+                "只能基于提供的内容作答，不要编造。"
+                "如果信息不足，请明确说明缺失信息。"
+                "\n\n问题：{question}"
+                "\n\n文档内容：\n{context}"
+                "\n\n请在答案最后追加一行“参考来源：”，列出用到的文档名和定位范围。"
+                "\n\n答案："
+            ),
+            input_variables=["question", "context"],
+        )
+        chain = answer_prompt | self.answer_llm
+        answer = chain.invoke({"question": question, "context": combined_context}).content
+        return answer
+
+    def _build_doc_id(self, file_path: Path) -> Tuple[str, str]:
+        source_hash = self._hash_file(file_path)
+        safe_stem = re.sub(r"[^0-9a-zA-Z]+", "_", file_path.stem).strip("_").lower() or "doc"
+        return f"{safe_stem}_{source_hash[:12]}", source_hash
+
+    @staticmethod
+    def _hash_file(file_path: Path) -> str:
+        hasher = hashlib.sha256()
+        with open(file_path, "rb") as f:
+            for chunk in iter(lambda: f.read(8192), b""):
+                hasher.update(chunk)
+        return hasher.hexdigest()
+
+    def _prepare_pageindex_source(self, file_path: Path, doc_id: str) -> Tuple[Path, str, str]:
+        suffix = file_path.suffix.lower()
+        if suffix == ".pdf":
+            return file_path, "pdf", "page"
+
+        raw_text = file_path.read_text(encoding="utf-8")
+        if suffix == ".txt":
+            markdown_text = f"# {file_path.stem}\n\n{raw_text.strip()}\n"
+        else:
+            has_heading = bool(re.search(r"^\s*#{1,6}\s+", raw_text, flags=re.MULTILINE))
+            markdown_text = raw_text if has_heading else f"# {file_path.stem}\n\n{raw_text.strip()}\n"
+
+        pageindex_source_path = self.pageindex_source_dir / f"{doc_id}.md"
+        with open(pageindex_source_path, "w", encoding="utf-8") as f:
+            f.write(markdown_text)
+        return pageindex_source_path, "md", "line"
+
+    def _build_doc_contexts(
+        self,
+        record: Dict[str, Any],
+        ranges: List[Dict[str, Any]],
+        padding: int,
+    ) -> List[str]:
+        contexts = []
+        pageindex_doc_id = record["pageindex_doc_id"]
+        location_unit = record.get("location_unit", "page")
+
+        for item in ranges:
+            start_location, end_location = self._expand_range(
+                item["start_location"],
+                item["end_location"],
+                padding,
+                location_unit,
+            )
+            location_expr = self._format_range_expression(start_location, end_location)
+            raw_content = self.pageindex_client.get_page_content(pageindex_doc_id, location_expr)
+
+            try:
+                page_items = json.loads(raw_content)
+            except json.JSONDecodeError:
+                continue
+
+            if isinstance(page_items, dict) and page_items.get("error"):
+                continue
+            if not isinstance(page_items, list) or not page_items:
+                continue
+
+            snippet_parts = []
+            for page_item in page_items:
+                content = str(page_item.get("content", "")).strip()
+                location = page_item.get("page")
+                if not content or location is None:
+                    continue
+                snippet_parts.append(
+                    f"--- {self._location_label(location_unit)} {location} ---\n{content}"
+                )
+
+            if not snippet_parts:
+                continue
+
+            contexts.append(
+                f"【文档 {record.get('title', record['doc_id'])}】\n"
+                f"定位范围: {self._format_display_range(start_location, end_location, location_unit)}\n"
+                f"定位原因: {item.get('reason', '结构树命中')}\n"
+                f"内容:\n{"\n\n".join(snippet_parts)}"
+            )
+
+        return contexts
+
+    @staticmethod
+    def _expand_range(start_location: int, end_location: int, padding: int, location_unit: str) -> Tuple[int, int]:
+        if location_unit != "page" or padding <= 0:
+            return start_location, end_location
+        return max(1, start_location - padding), max(1, end_location + padding)
+
+    @staticmethod
+    def _format_range_expression(start_location: int, end_location: int) -> str:
+        if start_location == end_location:
+            return str(start_location)
+        return f"{start_location}-{end_location}"
+
+    @staticmethod
+    def _format_display_range(start_location: int, end_location: int, location_unit: str) -> str:
+        label = MultiDocumentRAG._location_label(location_unit)
+        if start_location == end_location:
+            return f"{label} {start_location}"
+        return f"{label} {start_location}-{end_location}"
+
+    @staticmethod
+    def _location_label(location_unit: str) -> str:
+        return "页码" if location_unit == "page" else "行号"
+
+
+# ================== 6. 使用示例 ==================
+
+if __name__ == "__main__":
+    rag = MultiDocumentRAG(doc_folder="./test_docs", persist_dir="./rag_store")
+    rag.ingest_documents()
+
+    question = "谁能召唤亡灵？"
+    answer = rag.query(question, top_k_docs=2, context_pages=1)
+    print("最终答案:", answer)
