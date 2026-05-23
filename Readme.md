@@ -134,3 +134,79 @@ PageIndex 更适合承担第二阶段，也就是文档内精定位，而不是�
 3. 为查询增加重排序步骤，避免多个候选文档混入低相关页。
 4. 加入文档去重、更新和增量索引机制。
 5. 对扫描版 PDF 单独处理，必要时切换到 OCR 更强的解析链路。
+
+## Web 控制台
+
+当前目录已经新增一套 FastAPI + Vue 的 Web 控制台，支持：
+
+1. 在线上传 PDF、TXT、Markdown 文档并解析。
+2. 查看所有已入库文档的摘要。
+3. 查看单个文档的 PageIndex 结构树、原始 JSON 和输入 Markdown。
+4. 在当前知识库上直接发起问答查询。
+
+### 目录结构
+
+1. 后端入口： [web_api.py](web_api.py)
+2. Web 依赖： [requirements-web.txt](requirements-web.txt)
+3. Vue 前端： [frontend](frontend)
+
+### 首次安装
+
+在虚拟环境里安装后端依赖：
+
+```bash
+source /home/xy/work/rag/rag_venv/bin/activate
+cd /home/xy/work/rag/myRag
+python -m pip install -r requirements-web.txt
+```
+
+安装前端依赖并构建：
+
+```bash
+cd /home/xy/work/rag/myRag/frontend
+npm install
+npm run build
+```
+
+### 启动方式
+
+生产/单服务方式：
+
+```bash
+source /home/xy/work/rag/rag_venv/bin/activate
+cd /home/xy/work/rag/myRag
+uvicorn web_api:app --host 0.0.0.0 --port 8000
+```
+
+如果希望一键启动/关闭，也可以直接使用脚本：
+
+```bash
+cd /home/xy/work/rag/myRag
+./start_web.sh
+./stop_web.sh
+```
+
+启动后直接访问：
+
+```text
+http://127.0.0.1:8000/
+```
+
+前后端分离开发方式：
+
+1. 后端：
+
+```bash
+source /home/xy/work/rag/rag_venv/bin/activate
+cd /home/xy/work/rag/myRag
+uvicorn web_api:app --host 0.0.0.0 --port 8000 --reload
+```
+
+2. 前端：
+
+```bash
+cd /home/xy/work/rag/myRag/frontend
+npm run dev
+```
+
+Vite 已在 [frontend/vite.config.js](frontend/vite.config.js) 中代理 `/api` 到 `http://127.0.0.1:8000`。

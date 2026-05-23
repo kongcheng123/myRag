@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
+from langchain_community.vectorstores import Chroma
 from langchain_core.documents import Document
 from langchain_core.prompts import PromptTemplate
 from langchain_openai import ChatOpenAI
@@ -18,6 +19,7 @@ import pdfplumber
 CURRENT_DIR = Path(__file__).resolve().parent
 PAGEINDEX_ROOT = CURRENT_DIR.parent / "PageIndex"
 DEFAULT_DEEPSEEK_API_BASE = "https://api.deepseek.com/v1"
+PAGEINDEX_SOURCE_VERSION = 2
 
 
 def _load_runtime_env() -> None:
@@ -195,92 +197,109 @@ class Summarizer:
 
 
 # ================== 3. 持久化组件 ==================
+
+class LocalHashEmbeddings:
+    """本地可计算 embedding，用于离线环境下的摘要向量存储。"""
+
+    def __init__(self, dimensions: int = 256):
+        self.dimensions = dimensions
+
+    def embed_documents(self, texts: List[str]) -> List[List[float]]:
+        return [self._embed_text(text) for text in texts]
+
+    def embed_query(self, text: str) -> List[float]:
+        return self._embed_text(text)
+
+    def _embed_text(self, text: str) -> List[float]:
+        vector = [0.0] * self.dimensions
+        normalized_text = (text or "").strip().lower()
+        if not normalized_text:
+            return vector
+
+        tokens = re.findall(r"[\w\u4e00-\u9fff]+", normalized_text)
+        if not tokens:
+            tokens = [normalized_text]
+
+        for token in tokens:
+            digest = hashlib.blake2b(token.encode("utf-8"), digest_size=16).digest()
+            bucket = int.from_bytes(digest[:4], "big") % self.dimensions
+            sign = 1.0 if digest[4] % 2 == 0 else -1.0
+            weight = 1.0 + (digest[5] / 255.0)
+            vector[bucket] += sign * weight
+
+        magnitude = sum(value * value for value in vector) ** 0.5
+        if magnitude == 0:
+            return vector
+
+        return [value / magnitude for value in vector]
+
+
 class SummaryVectorStore:
-    """本地保存摘要信息，并用轻量字符匹配召回候选文档。"""
+    """使用向量数据库持久化摘要，并按相似度召回候选文档。"""
 
     def __init__(self, persist_dir: str):
         self.persist_dir = Path(persist_dir)
         self.persist_dir.mkdir(parents=True, exist_ok=True)
-        self.summary_path = self.persist_dir / "summaries.json"
-        self.summary_records = self._load()
-
-    def _load(self) -> Dict[str, Dict[str, Any]]:
-        if not self.summary_path.exists():
-            return {}
-
-        try:
-            with open(self.summary_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except (json.JSONDecodeError, OSError):
-            return {}
-
-        return data if isinstance(data, dict) else {}
-
-    def _save(self) -> None:
-        with open(self.summary_path, "w", encoding="utf-8") as f:
-            json.dump(self.summary_records, f, ensure_ascii=False, indent=2)
+        self.embedding_model = LocalHashEmbeddings()
+        self.summary_store = Chroma(
+            collection_name="doc_summaries",
+            embedding_function=self.embedding_model,
+            persist_directory=str(self.persist_dir),
+        )
 
     def add_document_summary(self, doc_id: str, summary: str, metadata: Dict[str, Any]):
-        self.summary_records[doc_id] = {
-            "summary": summary,
-            "metadata": metadata,
+        normalized_metadata = self._normalize_metadata(metadata)
+        existing = self.summary_store.get(ids=[doc_id])
+        if existing.get("ids"):
+            self.summary_store.delete(ids=[doc_id])
+
+        self.summary_store.add_texts(
+            texts=[summary],
+            metadatas=[normalized_metadata],
+            ids=[doc_id],
+        )
+
+    def ensure_document_summary(self, doc_id: str, summary: str, metadata: Dict[str, Any]) -> None:
+        normalized_metadata = self._normalize_metadata(metadata)
+        existing = self.get_document_summary(doc_id)
+        if existing and existing.get("summary") == summary and existing.get("metadata") == normalized_metadata:
+            return
+
+        self.add_document_summary(doc_id, summary, normalized_metadata)
+
+    def get_document_summary(self, doc_id: str) -> Dict[str, Any]:
+        result = self.summary_store.get(ids=[doc_id])
+        ids = result.get("ids", [])
+        if not ids:
+            return {}
+
+        documents = result.get("documents", [])
+        metadatas = result.get("metadatas", [])
+        return {
+            "summary": documents[0] if documents else "",
+            "metadata": metadatas[0] if metadatas else {},
         }
-        self._save()
+
+    def delete_document_summary(self, doc_id: str) -> None:
+        if not doc_id:
+            return
+
+        existing = self.summary_store.get(ids=[doc_id])
+        if existing.get("ids"):
+            self.summary_store.delete(ids=[doc_id])
 
     def search_documents_by_query(self, query: str, k: int = 5) -> List[Tuple[Document, float]]:
-        scored_documents = []
-        for doc_id, item in self.summary_records.items():
-            summary = str(item.get("summary", ""))
-            metadata = item.get("metadata", {}) if isinstance(item.get("metadata", {}), dict) else {}
-            score = self._score_summary(query, summary, metadata)
-            if score <= 0:
-                continue
-
-            document = Document(
-                page_content=summary,
-                metadata={
-                    **metadata,
-                    "doc_id": metadata.get("doc_id") or doc_id,
-                },
-            )
-            scored_documents.append((document, float(score)))
-
-        scored_documents.sort(key=lambda item: item[1], reverse=True)
-        return scored_documents[:k]
+        return self.summary_store.similarity_search_with_score(query, k=k)
 
     @staticmethod
-    def _tokenize(text: str) -> List[str]:
-        return re.findall(r"[\w\u4e00-\u9fff]+", (text or "").lower())
-
-    @classmethod
-    def _score_summary(cls, query: str, summary: str, metadata: Dict[str, Any]) -> int:
-        query_text = "".join((query or "").lower().split())
-        if not query_text:
-            return 0
-
-        search_text = " ".join(
-            [
-                str(metadata.get("title", "")),
-                summary,
-                str(metadata.get("source_type", "")),
-            ]
-        ).lower()
-        normalized_search_text = "".join(search_text.split())
-        if not normalized_search_text:
-            return 0
-
-        direct_match_bonus = len(query_text) * 2 if query_text in normalized_search_text else 0
-        query_tokens = set(cls._tokenize(query))
-        summary_tokens = set(cls._tokenize(search_text))
-        token_overlap_score = len(query_tokens & summary_tokens) * 3
-
-        query_chars = {char for char in query_text if char.isalnum() or "\u4e00" <= char <= "\u9fff"}
-        summary_chars = {
-            char for char in normalized_search_text if char.isalnum() or "\u4e00" <= char <= "\u9fff"
-        }
-        char_overlap_score = len(query_chars & summary_chars)
-
-        return direct_match_bonus + token_overlap_score + char_overlap_score
+    def _normalize_metadata(metadata: Dict[str, Any]) -> Dict[str, Any]:
+        normalized_metadata: Dict[str, Any] = {}
+        for key, value in metadata.items():
+            if isinstance(value, (str, int, float, bool)) or value is None:
+                normalized_metadata[key] = value
+            else:
+                normalized_metadata[key] = json.dumps(value, ensure_ascii=False, sort_keys=True)
+        return normalized_metadata
 
 
 class DocumentRegistry:
@@ -316,6 +335,12 @@ class DocumentRegistry:
 
     def contains(self, doc_id: str) -> bool:
         return doc_id in self.records
+
+    def remove(self, doc_id: str) -> Dict[str, Any]:
+        record = self.records.pop(doc_id, {})
+        if record:
+            self.save()
+        return record
 
 
 # ================== 4. PageIndex 精定位 ==================
@@ -356,6 +381,21 @@ class PageIndexLocator:
         if not structure_json:
             return []
 
+        return self.locate_relevant_ranges_from_structure(
+            question,
+            structure_json,
+            max_ranges=max_ranges,
+        )
+
+    def locate_relevant_ranges_from_structure(
+        self,
+        question: str,
+        structure_json: str,
+        max_ranges: int = 2,
+    ) -> List[Dict[str, Any]]:
+        if not structure_json:
+            return []
+
         chain = self.range_prompt | self.llm
         response = chain.invoke(
             {
@@ -369,6 +409,54 @@ class PageIndexLocator:
             return ranges
 
         return self._fallback_ranges(question, structure_json, max_ranges=max_ranges)
+
+    def extract_matching_nodes(
+        self,
+        structure_json: str,
+        ranges: List[Dict[str, Any]],
+        max_nodes: int = 8,
+    ) -> List[Dict[str, Any]]:
+        if not structure_json or not ranges:
+            return []
+
+        try:
+            structure = json.loads(structure_json)
+        except json.JSONDecodeError:
+            return []
+
+        nodes = self._flatten_nodes(structure)
+        matched_nodes = []
+        seen = set()
+
+        for item in ranges:
+            target_range = (item.get("start_location", 0), item.get("end_location", 0))
+            for node in nodes:
+                node_range = self._node_to_range(node)
+                if not node_range:
+                    continue
+                if not self._ranges_overlap(target_range, node_range):
+                    continue
+
+                node_id = str(node.get("node_id") or f"{node_range[0]}-{node_range[1]}-{node.get('title', '')}")
+                if node_id in seen:
+                    continue
+                seen.add(node_id)
+
+                matched_nodes.append(
+                    {
+                        "node_id": str(node.get("node_id", "")),
+                        "title": str(node.get("title", "未命名节点")).strip() or "未命名节点",
+                        "summary": str(node.get("summary") or node.get("prefix_summary") or "").strip(),
+                        "start_location": node_range[0],
+                        "end_location": node_range[1],
+                        "reason": str(item.get("reason", "结构树命中")).strip() or "结构树命中",
+                    }
+                )
+
+                if len(matched_nodes) >= max_nodes:
+                    return matched_nodes
+
+        return matched_nodes
 
     def _parse_ranges(self, raw_text: str, max_ranges: int) -> List[Dict[str, Any]]:
         json_text = self._extract_json_text(raw_text)
@@ -498,6 +586,12 @@ class PageIndexLocator:
         return ()
 
     @staticmethod
+    def _ranges_overlap(first_range: Tuple[int, int], second_range: Tuple[int, int]) -> bool:
+        if not first_range or not second_range:
+            return False
+        return first_range[0] <= second_range[1] and second_range[0] <= first_range[1]
+
+    @staticmethod
     def _score_node(question: str, node: Dict[str, Any]) -> int:
         question_text = "".join(question.lower().split())
         if not question_text:
@@ -532,6 +626,7 @@ class MultiDocumentRAG:
         self.registry = DocumentRegistry(self.persist_dir / "document_registry.json")
         self.pageindex_source_dir = self.persist_dir / "pageindex_sources"
         self.pageindex_source_dir.mkdir(parents=True, exist_ok=True)
+        self._sync_summary_vector_store()
 
         self.pageindex_client = PageIndexClient(
             workspace=str(self.persist_dir / "pageindex_workspace"),
@@ -560,9 +655,17 @@ class MultiDocumentRAG:
                 continue
 
             doc_id, source_hash = self._build_doc_id(file_path)
-            if self.registry.contains(doc_id):
+            existing_record = self.registry.get(doc_id)
+            if self._can_reuse_index(existing_record, source_hash):
+                self.vector_store.ensure_document_summary(
+                    doc_id,
+                    existing_record.get("summary", ""),
+                    self._build_summary_metadata(existing_record),
+                )
                 print(f"已跳过已入库文档: {doc_id}")
                 continue
+            if existing_record:
+                print(f"检测到文档预处理规则已更新，重新构建索引: {doc_id}")
 
             summary = self.summarizer.summarize_document(pages, file_path.stem)
             pageindex_source_path, pageindex_mode, location_unit = self._prepare_pageindex_source(file_path, doc_id)
@@ -580,30 +683,48 @@ class MultiDocumentRAG:
                 "source_type": suffix.lstrip("."),
                 "location_unit": location_unit,
                 "source_hash": source_hash,
+                "pageindex_source_version": PAGEINDEX_SOURCE_VERSION,
                 "summary": summary,
                 "ingested_at": datetime.now().isoformat(timespec="seconds"),
             }
             self.registry.register(record)
 
-            metadata = {
-                "source": record["source_path"],
-                "doc_id": doc_id,
-                "pageindex_doc_id": pageindex_doc_id,
-                "title": record["title"],
-                "total_pages": len(pages),
-                "source_type": record["source_type"],
-                "location_unit": location_unit,
-            }
-            self.vector_store.add_document_summary(doc_id, summary, metadata)
+            self.vector_store.add_document_summary(doc_id, summary, self._build_summary_metadata(record))
             print(f"已入库文档: {doc_id}，摘要: {summary[:100]}...")
+
+    def remove_document(self, doc_id: str) -> Dict[str, Any]:
+        record = self.registry.get(doc_id)
+        if not record:
+            return {}
+
+        self.vector_store.delete_document_summary(doc_id)
+        self.registry.remove(doc_id)
+        self._remove_managed_file(record.get("source_path", ""), self.doc_folder)
+        self._remove_managed_file(record.get("pageindex_source_path", ""), self.pageindex_source_dir)
+        self._remove_pageindex_workspace_entry(record.get("pageindex_doc_id", ""))
+        return record
 
     def query(
         self,
         question: str,
-        top_k_docs: int = 3,
+        top_k_docs: int = 5,
         context_pages: int = 1,
         max_ranges_per_doc: int = 2,
     ) -> str:
+        return self.query_with_trace(
+            question,
+            top_k_docs=top_k_docs,
+            context_pages=context_pages,
+            max_ranges_per_doc=max_ranges_per_doc,
+        )["answer"]
+
+    def query_with_trace(
+        self,
+        question: str,
+        top_k_docs: int = 5,
+        context_pages: int = 1,
+        max_ranges_per_doc: int = 2,
+    ) -> Dict[str, Any]:
         """
         查询步骤：
         1. 用摘要向量库召回候选文档。
@@ -613,10 +734,18 @@ class MultiDocumentRAG:
         """
         doc_results = self.vector_store.search_documents_by_query(question, k=top_k_docs)
         if not doc_results:
-            return "未找到相关文档。"
+            return {
+                "question": question,
+                "answer": "未找到相关文档。",
+                "candidates": [],
+                "matched_documents": [],
+            }
 
         contexts = []
-        for doc_document, _ in doc_results:
+        candidates = []
+        matched_documents = []
+
+        for doc_document, score in doc_results:
             doc_id = doc_document.metadata.get("doc_id")
             if not doc_id:
                 continue
@@ -625,22 +754,48 @@ class MultiDocumentRAG:
             if not record:
                 continue
 
+            candidate_entry = self._build_candidate_entry(record, doc_document, score)
+            candidates.append(candidate_entry)
+
             pageindex_doc_id = record.get("pageindex_doc_id")
             if not pageindex_doc_id:
+                matched_documents.append(
+                    {
+                        **candidate_entry,
+                        "matched_ranges": [],
+                        "matched_nodes": [],
+                    }
+                )
                 continue
 
-            ranges = self.pageindex_locator.locate_relevant_ranges(
-                pageindex_doc_id,
+            structure_json = self.pageindex_client.get_document_structure(pageindex_doc_id)
+            ranges = self.pageindex_locator.locate_relevant_ranges_from_structure(
                 question,
+                structure_json,
                 max_ranges=max_ranges_per_doc,
             )
+            matched_nodes = self.pageindex_locator.extract_matching_nodes(structure_json, ranges)
+
+            matched_documents.append(
+                {
+                    **candidate_entry,
+                    "matched_ranges": self._serialize_ranges(record, ranges),
+                    "matched_nodes": self._serialize_matched_nodes(record, matched_nodes),
+                }
+            )
+
             if not ranges:
                 continue
 
             contexts.extend(self._build_doc_contexts(record, ranges, padding=context_pages))
 
         if not contexts:
-            return "在候选文档中未能通过 PageIndex 定位到相关内容。"
+            return {
+                "question": question,
+                "answer": "在候选文档中未能通过 PageIndex 定位到相关内容。",
+                "candidates": candidates,
+                "matched_documents": matched_documents,
+            }
 
         combined_context = "\n\n---\n\n".join(contexts)
         answer_prompt = PromptTemplate(
@@ -657,7 +812,57 @@ class MultiDocumentRAG:
         )
         chain = answer_prompt | self.answer_llm
         answer = chain.invoke({"question": question, "context": combined_context}).content
-        return answer
+        return {
+            "question": question,
+            "answer": answer,
+            "candidates": candidates,
+            "matched_documents": matched_documents,
+        }
+
+    @staticmethod
+    def _build_candidate_entry(record: Dict[str, Any], doc_document: Document, score: float) -> Dict[str, Any]:
+        return {
+            "doc_id": record.get("doc_id") or doc_document.metadata.get("doc_id") or "",
+            "title": record.get("title") or doc_document.metadata.get("title") or "未命名文档",
+            "score": round(float(score), 2),
+            "summary": record.get("summary") or doc_document.page_content,
+            "pageindex_doc_id": record.get("pageindex_doc_id", ""),
+        }
+
+    def _serialize_ranges(self, record: Dict[str, Any], ranges: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        location_unit = record.get("location_unit", "page")
+        serialized_ranges = []
+        for item in ranges:
+            start_location = int(item.get("start_location", 0))
+            end_location = int(item.get("end_location", start_location))
+            serialized_ranges.append(
+                {
+                    "start_location": start_location,
+                    "end_location": end_location,
+                    "display_range": self._format_display_range(start_location, end_location, location_unit),
+                    "reason": str(item.get("reason", "结构树命中")).strip() or "结构树命中",
+                }
+            )
+        return serialized_ranges
+
+    def _serialize_matched_nodes(self, record: Dict[str, Any], nodes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        location_unit = record.get("location_unit", "page")
+        serialized_nodes = []
+        for node in nodes:
+            start_location = int(node.get("start_location", 0))
+            end_location = int(node.get("end_location", start_location))
+            serialized_nodes.append(
+                {
+                    "node_id": node.get("node_id", ""),
+                    "title": node.get("title", "未命名节点"),
+                    "summary": node.get("summary", ""),
+                    "reason": node.get("reason", "结构树命中"),
+                    "start_location": start_location,
+                    "end_location": end_location,
+                    "display_range": self._format_display_range(start_location, end_location, location_unit),
+                }
+            )
+        return serialized_nodes
 
     def _build_doc_id(self, file_path: Path) -> Tuple[str, str]:
         source_hash = self._hash_file(file_path)
@@ -672,6 +877,158 @@ class MultiDocumentRAG:
                 hasher.update(chunk)
         return hasher.hexdigest()
 
+    def _can_reuse_index(self, record: Dict[str, Any], source_hash: str) -> bool:
+        if not record:
+            return False
+
+        if record.get("source_hash") != source_hash:
+            return False
+
+        if record.get("pageindex_source_version") != PAGEINDEX_SOURCE_VERSION:
+            return False
+
+        pageindex_doc_id = record.get("pageindex_doc_id")
+        if not pageindex_doc_id:
+            return False
+
+        pageindex_doc_path = self.persist_dir / "pageindex_workspace" / f"{pageindex_doc_id}.json"
+        return pageindex_doc_path.exists()
+
+    def _sync_summary_vector_store(self) -> None:
+        for record in self.registry.records.values():
+            doc_id = record.get("doc_id", "")
+            summary = record.get("summary", "")
+            if not doc_id or not summary:
+                continue
+            self.vector_store.ensure_document_summary(doc_id, summary, self._build_summary_metadata(record))
+
+    def _remove_managed_file(self, raw_path: str, root: Path) -> None:
+        if not raw_path:
+            return
+
+        try:
+            candidate = Path(raw_path).expanduser().resolve()
+            managed_root = root.resolve()
+        except OSError:
+            return
+
+        if not candidate.is_relative_to(managed_root) or not candidate.is_file():
+            return
+
+        try:
+            candidate.unlink()
+        except OSError:
+            pass
+
+    def _remove_pageindex_workspace_entry(self, pageindex_doc_id: str) -> None:
+        if not pageindex_doc_id:
+            return
+
+        workspace_dir = self.persist_dir / "pageindex_workspace"
+        document_path = workspace_dir / f"{pageindex_doc_id}.json"
+        meta_path = workspace_dir / "_meta.json"
+
+        if document_path.exists():
+            try:
+                document_path.unlink()
+            except OSError:
+                pass
+
+        if meta_path.exists():
+            try:
+                with meta_path.open("r", encoding="utf-8") as handle:
+                    meta = json.load(handle)
+            except (OSError, json.JSONDecodeError):
+                meta = None
+
+            if isinstance(meta, dict) and pageindex_doc_id in meta:
+                meta.pop(pageindex_doc_id, None)
+                try:
+                    with meta_path.open("w", encoding="utf-8") as handle:
+                        json.dump(meta, handle, ensure_ascii=False, indent=2)
+                except OSError:
+                    pass
+
+        self.pageindex_client.documents.pop(pageindex_doc_id, None)
+
+    @staticmethod
+    def _build_summary_metadata(record: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "source": record.get("source_path", ""),
+            "doc_id": record.get("doc_id", ""),
+            "pageindex_doc_id": record.get("pageindex_doc_id", ""),
+            "title": record.get("title", ""),
+            "total_pages": record.get("total_pages", 0),
+            "source_type": record.get("source_type", ""),
+            "location_unit": record.get("location_unit", "line"),
+        }
+
+    @staticmethod
+    def _convert_txt_to_markdown(raw_text: str, fallback_title: str) -> str:
+        lines = raw_text.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff").split("\n")
+        markdown_lines: List[str] = []
+        title_written = False
+
+        for index, line in enumerate(lines):
+            stripped = line.strip()
+            if not stripped:
+                markdown_lines.append("")
+                continue
+
+            if not title_written:
+                markdown_lines.append(f"# {stripped or fallback_title}")
+                title_written = True
+                continue
+
+            heading_level, heading_text = MultiDocumentRAG._promote_plaintext_heading(stripped, lines, index)
+            if heading_level:
+                markdown_lines.append(f"{'#' * heading_level} {heading_text}")
+            else:
+                markdown_lines.append(stripped)
+
+        if not title_written:
+            markdown_lines.append(f"# {fallback_title}")
+
+        return "\n".join(markdown_lines).strip() + "\n"
+
+    @staticmethod
+    def _promote_plaintext_heading(line: str, all_lines: List[str], index: int) -> Tuple[int, str]:
+        normalized = line.strip()
+
+        chinese_section_match = re.match(r"^([一二三四五六七八九十百千]+)[、.．]\s*(.+)$", normalized)
+        if chinese_section_match:
+            return 2, chinese_section_match.group(2).strip()
+
+        numeric_section_match = re.match(r"^(\d+)[、.．)]\s*(.+)$", normalized)
+        if numeric_section_match:
+            return 3, numeric_section_match.group(2).strip()
+
+        previous_non_empty = ""
+        for previous_line in reversed(all_lines[:index]):
+            if previous_line.strip():
+                previous_non_empty = previous_line.strip()
+                break
+
+        next_non_empty = ""
+        for next_line in all_lines[index + 1:]:
+            if next_line.strip():
+                next_non_empty = next_line.strip()
+                break
+
+        is_short_standalone_heading = (
+            len(normalized) <= 20
+            and "：" not in normalized
+            and ":" not in normalized
+            and not re.search(r"[。！？?!]", normalized)
+            and not normalized.startswith(("-", "*", "└", "│"))
+            and previous_non_empty != normalized
+            and next_non_empty
+        )
+        if is_short_standalone_heading:
+            return 2, normalized
+
+        return 0, ""
+
     def _prepare_pageindex_source(self, file_path: Path, doc_id: str) -> Tuple[Path, str, str]:
         suffix = file_path.suffix.lower()
         if suffix == ".pdf":
@@ -679,7 +1036,7 @@ class MultiDocumentRAG:
 
         raw_text = file_path.read_text(encoding="utf-8")
         if suffix == ".txt":
-            markdown_text = f"# {file_path.stem}\n\n{raw_text.strip()}\n"
+            markdown_text = self._convert_txt_to_markdown(raw_text, fallback_title=file_path.stem)
         else:
             has_heading = bool(re.search(r"^\s*#{1,6}\s+", raw_text, flags=re.MULTILINE))
             markdown_text = raw_text if has_heading else f"# {file_path.stem}\n\n{raw_text.strip()}\n"
@@ -772,5 +1129,5 @@ if __name__ == "__main__":
     rag.ingest_documents()
 
     question = "谁能召唤亡灵？"
-    answer = rag.query(question, top_k_docs=2, context_pages=1)
+    answer = rag.query(question, top_k_docs=5, context_pages=1)
     print("最终答案:", answer)
